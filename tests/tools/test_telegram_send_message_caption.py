@@ -22,37 +22,9 @@ import pytest
 def _install_telegram_mock(monkeypatch: pytest.MonkeyPatch, bot_factory: MagicMock) -> None:
     parse_mode = SimpleNamespace(MARKDOWN_V2="MarkdownV2", HTML="HTML")
     constants_mod = SimpleNamespace(ParseMode=parse_mode)
-
-    class InlineKeyboardButton:
-        def __init__(self, text, *, url=None, callback_data=None):
-            self.text = text
-            self.url = url
-            self.callback_data = callback_data
-
-        def to_dict(self):
-            data = {"text": self.text}
-            if self.url is not None:
-                data["url"] = self.url
-            if self.callback_data is not None:
-                data["callback_data"] = self.callback_data
-            return data
-
-    class InlineKeyboardMarkup:
-        def __init__(self, inline_keyboard):
-            self.inline_keyboard = inline_keyboard
-
-        def to_dict(self):
-            return {
-                "inline_keyboard": [
-                    [button.to_dict() for button in row] for row in self.inline_keyboard
-                ]
-            }
-
     _MessageEntity = lambda **_kw: SimpleNamespace(**_kw)
     telegram_mod = SimpleNamespace(
         Bot=bot_factory,
-        InlineKeyboardButton=InlineKeyboardButton,
-        InlineKeyboardMarkup=InlineKeyboardMarkup,
         MessageEntity=_MessageEntity,
         constants=constants_mod,
     )
@@ -93,7 +65,7 @@ def _tmpfile(suffix: str) -> str:
 
 
 def test_image_caption_rides_bubble_no_separate_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tools.send_message_tool import _send_telegram
+    from plugins.platforms.telegram.standalone import _send_telegram
 
     _no_proxy(monkeypatch)
     bot = _make_bot()
@@ -113,7 +85,7 @@ def test_image_caption_rides_bubble_no_separate_text(monkeypatch: pytest.MonkeyP
 
 
 def test_multi_file_keeps_separate_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tools.send_message_tool import _send_telegram
+    from plugins.platforms.telegram.standalone import _send_telegram
 
     _no_proxy(monkeypatch)
     bot = _make_bot()
