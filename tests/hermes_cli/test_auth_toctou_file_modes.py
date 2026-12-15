@@ -8,7 +8,7 @@ create and chmod the file existed at the process umask (typically ``0o644``),
 briefly exposing OAuth tokens to other local users on multi-user hosts. The
 writers now go through ``utils.atomic_json_write(mode=0o600)`` whose mkstemp temp
 file is ``O_EXCL`` at 0600 on creation (the cross-writer invariant lives in
-``tests/test_private_credential_writers.py``).
+``tests/agent/test_private_credential_writers.py``).
 
 These tests stay green only while the token file and its parent directory
 end up at ``0o600`` / ``0o700`` after every write. POSIX-only — the mode-bit
@@ -25,10 +25,7 @@ import sys
 import pytest
 
 
-pytestmark = pytest.mark.skipif(
-    sys.platform.startswith("win"),
-    reason="POSIX mode bits not enforced on Windows",
-)
+pytestmark = pytest.mark.platforms("posix")  # POSIX mode bits not enforced on Windows
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +130,7 @@ def test_shared_nous_store_writes_0o600_with_0o700_parent(tmp_path, monkeypatch)
             "obtained_at": "2026-01-01T00:00:00Z",
             "expires_at": "2026-01-01T01:00:00Z",
         }
-        auth_mod._write_shared_nous_state(state)
+        auth_mod._write_shared_nous_state(state, renewal=False)
         path = auth_mod._nous_shared_store_path()
     finally:
         os.umask(old_umask)
