@@ -1,5 +1,8 @@
+import type { GatewayEventName } from '@hermes/shared'
 import { act, cleanup } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { preserveLocalSystemNotices } from '@/lib/chat-messages'
 
 import { type MessageStreamHarness, renderMessageStream } from './test-harness'
 
@@ -7,7 +10,7 @@ const SID = 'timeline-session'
 
 let stream: MessageStreamHarness
 
-const event = (type: string, timestamp: number, payload: Record<string, unknown> = {}) =>
+const event = (type: GatewayEventName, timestamp: number, payload: Record<string, unknown> = {}) =>
   act(() => stream.handleEvent({ payload: { ...payload, timestamp }, session_id: SID, type }))
 
 describe('live transcript timeline events', () => {
@@ -65,13 +68,54 @@ describe('live transcript timeline events', () => {
     expect([assistant?.timestamp, assistant?.completedAt]).toEqual([301.875, 301.875])
   })
 
-  it('uses the gateway event time for a review summary system row', () => {
-    event('review.summary', 401.625, { text: 'Review saved.' })
+  it.each([SID, 'background-session'])('appends the full model-switch warning to its owning session %s', sessionId => {
+    act(() => stream.handleEvent({ payload: { timestamp: 450 }, session_id: sessionId, type: 'message.start' }))
+    const focusedBefore = stream.state(SID)
+    const before = stream.state(sessionId)
 
-    const system = stream.state(SID).messages.find(message => message.role === 'system')
+    const text =
+      '  PROVIDER AUTOMATICALLY CHANGED: openai-codex -> openrouter. Additional costs may apply.\n\n' +
+      'Catalog validation notice. Keep <b>literal markup</b> and \u001b[31mcontrol text\u001b[0m.\n'
 
-    expect(system?.timestamp).toBe(401.625)
-    expect(system?.parts[0].timestamp).toBe(401.625)
+    expect(before.busy).toBe(true)
+    act(() =>
+      stream.handleEvent({
+        payload: { kind: 'model-switch-warning', text, timestamp: 451.625 },
+        session_id: sessionId,
+        type: 'status.update'
+      })
+    )
+
+    const after = stream.state(sessionId)
+    expect(after.messages.at(-1)).toMatchObject({
+      parts: [{ text: `warning: ${text}`, timestamp: 451.625, type: 'text' }],
+      role: 'system',
+      timestamp: 451.625
+    })
+    expect(after.messages.slice(0, -1)).toEqual(before.messages)
+    expect({ ...after, messages: before.messages }).toEqual(before)
+
+    if (sessionId !== SID) {
+      expect(stream.state(SID)).toEqual(focusedBefore)
+    }
+
+    // A renderer-made notice: the post-turn durable refresh re-grafts it instead of dropping it.
+    expect(preserveLocalSystemNotices(before.messages, after.messages)).toEqual(after.messages)
+  })
+
+  it('appends one model-switch warning per replay occurrence', () => {
+    const warning = { kind: 'model-switch-warning', text: 'Repeated notice.', timestamp: 900 }
+    const send = (seq: number) =>
+      act(() =>
+        stream.handleEvent({ payload: warning, replay_epoch: 'epoch-1', seq, session_id: SID, type: 'status.update' })
+      )
+
+    send(42)
+    send(42)
+    expect(stream.state(SID).messages.filter(row => row.role === 'system')).toHaveLength(1)
+
+    send(43)
+    expect(stream.state(SID).messages.filter(row => row.role === 'system')).toHaveLength(2)
   })
 
   it('uses session.info time when it is the only stop boundary', () => {

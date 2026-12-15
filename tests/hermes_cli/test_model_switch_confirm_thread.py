@@ -17,6 +17,8 @@ synchronous.
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from hermes_cli.model_switch import ModelSwitchResult
 
 
@@ -125,12 +127,19 @@ def test_confirm_runs_off_main_thread_when_tui_present(monkeypatch):
     # recorder onto the instance so the worker thread hits it.
     monkeypatch.setattr(stub, "_confirm_expensive_model_switch", _confirm.__get__(stub))
 
+    before = set(threading.enumerate())
     cli_mod.HermesCLI._handle_model_switch(
         stub, "/model claude-sonnet-4.6 --provider anthropic"
     )
 
-    # The worker thread performs the confirm and completes the apply.
-    assert ready.wait(timeout=10)
+    # The worker thread performs the confirm and completes the apply. Join it before asserting:
+    # a daemon worker still applying (and printing) when the test file's interpreter exits aborts
+    # it holding the stdout lock (CI: "could not acquire lock for <stdout> at interpreter shutdown").
+    workers = [t for t in threading.enumerate() if t not in before]
+    for worker in workers:
+        worker.join(timeout=10)
+    assert not any(worker.is_alive() for worker in workers)
+    assert ready.is_set()
     assert called_on["is_main"] is False
 
     # Apply still lands on CLI + agent state.
@@ -164,3 +173,91 @@ def test_confirm_stays_synchronous_without_app(monkeypatch):
     assert called_on.get("is_main") is True
     assert stub.model == "claude-sonnet-4.6"
     assert stub.provider == "anthropic"
+
+
+def test_classic_cli_reset_to_auto_default_suppresses_provider_warning(monkeypatch):
+    stub = _StubCLI()
+    stub.agent = _FakeAgent()  # type: ignore[assignment]
+    printed = []
+    cli_mod = _patch_deps(monkeypatch, printed)
+    result = _make_result()
+    result.provider_switch_warning = _PROVIDER_WARNING
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_: result)
+    monkeypatch.setattr(
+        "hermes_cli.cli_model_switch_mixin._configured_default_route",
+        lambda: ("claude-sonnet-4.6", ""),
+    )
+    monkeypatch.setattr(cli_mod.HermesCLI, "_persist_model_switch_to_session", lambda *a: None)
+
+    cli_mod.HermesCLI._handle_model_switch(stub, "/model reset")  # type: ignore[arg-type]
+
+    assert stub.model == "claude-sonnet-4.6" and stub.provider == "anthropic"
+    assert not any(_PROVIDER_WARNING in line for line in printed)
+
+
+_PROVIDER_WARNING = (
+    "PROVIDER AUTOMATICALLY CHANGED: openrouter -> anthropic. "
+    "No --provider argument was supplied. This change may incur additional costs."
+)
+
+
+def _apply_implicit_switch(stub, cli_mod, result, picker):
+    if picker:
+        stub._apply_model_switch_result = (
+            lambda *a, **k: cli_mod.HermesCLI._apply_model_switch_result(stub, *a, **k))
+        cli_mod.HermesCLI._confirm_and_apply_model_switch_result(stub, result, False)
+    else:
+        cli_mod.HermesCLI._handle_model_switch(stub, "/model claude-sonnet-4.6 --session")
+
+
+@pytest.mark.parametrize("picker", [False, True])
+def test_provider_warning_is_bold_red_after_swap_before_success(monkeypatch, picker):
+    stub = _StubCLI()
+    stub.agent = _FakeAgent()
+    printed = []
+    cli_mod = _patch_deps(monkeypatch, printed)
+    result = _make_result()
+    result.provider_switch_warning = _PROVIDER_WARNING
+    result.warning_message = "Ordinary validation warning."
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_: result)
+    monkeypatch.setattr(cli_mod.HermesCLI, "_persist_model_switch_to_session", lambda *a: None)
+    swapped_when_warned = []
+
+    def _record(text, *a, **k):
+        printed.append(str(text))
+        if _PROVIDER_WARNING in str(text):
+            swapped_when_warned.append(stub.agent.model)
+
+    monkeypatch.setattr(cli_mod, "_cprint", _record)
+    _apply_implicit_switch(stub, cli_mod, result, picker)
+
+    warning_line = f"\033[1;31m  🚨 {_PROVIDER_WARNING}\033[0m"
+    assert warning_line in printed
+    success = next(line for line in printed if "claude-sonnet-4.6" in line)
+    assert printed.index(warning_line) < printed.index(success)
+    assert swapped_when_warned == [result.new_model]
+    assert any(result.warning_message in line for line in printed)
+
+
+@pytest.mark.parametrize("picker", [False, True])
+@pytest.mark.parametrize("failure", ["cancel", "swap"])
+def test_unapplied_cli_switch_has_no_provider_warning(monkeypatch, picker, failure):
+    stub = _StubCLI()
+    stub.agent = _FakeAgent()
+    printed = []
+    cli_mod = _patch_deps(monkeypatch, printed)
+    result = _make_result()
+    result.provider_switch_warning = _PROVIDER_WARNING
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_: result)
+    if failure == "cancel":
+        stub._confirm_expensive_model_switch = lambda result: False
+    else:
+        def _fail(**kwargs):
+            raise RuntimeError("offline swap failure")
+        stub.agent.switch_model = _fail
+
+    _apply_implicit_switch(stub, cli_mod, result, picker)
+
+    assert not any(_PROVIDER_WARNING in line for line in printed)
+    assert stub.model == stub.agent.model == "old/model"
+    assert stub.provider == stub.agent.provider == "openrouter"
