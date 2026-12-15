@@ -1,8 +1,12 @@
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
 """Tests for gateway /status behavior and token persistence."""
 
+import asyncio
 from datetime import datetime
+import json
+import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +21,8 @@ from gateway.session import (
     SessionStore,
     build_session_key,
 )
+from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
+from tests.fixtures.storage_seed import seed_session
 
 
 def _make_source(platform: Platform = Platform.TELEGRAM) -> SessionSource:
@@ -37,10 +43,27 @@ def _make_event(text: str, *, platform: Platform = Platform.TELEGRAM) -> Message
     )
 
 
+def _row(**fields):
+    """A session record as the storage interface returns it; fields /status reads and the test omits are None."""
+    columns = ("model", "billing_provider", "billing_base_url", "title", "input_tokens", "output_tokens",
+               "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
+    return SimpleNamespace(**{**dict.fromkeys(columns), **fields})
+
+
+def _route(model, billing_provider, billing_base_url=None):
+    """A recent-route usage row as the storage interface returns it."""
+    return SimpleNamespace(route=SimpleNamespace(model=model, billing_provider=billing_provider,
+                                                 billing_base_url=billing_base_url, billing_mode=None),
+                           api_call_count=0)
+
+
 def _make_runner(session_entry: SessionEntry, *, platform: Platform = Platform.TELEGRAM):
     from gateway.run import GatewayRunner
 
-    runner = object.__new__(GatewayRunner)
+    class _Runner(GatewayRunner):
+        persistence = None  # the storage interface handle the test gives the runner
+
+    runner = object.__new__(_Runner)
     runner.config = GatewayConfig(
         platforms={platform: PlatformConfig(enabled=True, token="***")}
     )
@@ -57,14 +80,14 @@ def _make_runner(session_entry: SessionEntry, *, platform: Platform = Platform.T
     runner.session_store.rewrite_transcript = MagicMock()
     runner.session_store.update_session = MagicMock()
     runner._running_agents = {}
-    runner._session_run_generation = {}
     runner._pending_messages = {}
-    runner._pending_approvals = {}
-    runner._session_db = AsyncSessionDB(MagicMock())
-    runner._session_db._db.get_session_title.return_value = None
+    runner._session_db = MagicMock()
+    runner.persistence = MagicMock()
+    runner.persistence.aio.sessions.get_title = AsyncMock(return_value=None)
+    runner.persistence.aio.usage.recent_route = AsyncMock(return_value=None)
     # Default: no DB row → /status reports 0 tokens.  Tests that exercise
     # the populated path override this.
-    runner._session_db._db.get_session.return_value = None
+    runner.persistence.aio.sessions.get = AsyncMock(return_value=None)
     runner._reasoning_config = None
     runner._provider_routing = {}
     runner._fallback_model = None
@@ -75,7 +98,6 @@ def _make_runner(session_entry: SessionEntry, *, platform: Platform = Platform.T
     runner._set_session_env = lambda _context: None
     runner._should_send_voice_reply = lambda *_args, **_kwargs: False
     runner._send_voice_reply = AsyncMock()
-    runner._capture_gateway_honcho_if_configured = lambda *args, **kwargs: None
     runner._emit_gateway_run_progress = AsyncMock()
     return runner
 
@@ -83,7 +105,7 @@ def _make_runner(session_entry: SessionEntry, *, platform: Platform = Platform.T
 @pytest.mark.asyncio
 async def test_status_command_reads_token_totals_from_session_db():
     """Regression test for #17158: /status must source token totals from the
-    SQLite SessionDB (where run_agent.py persists them) and sum all component
+    SQLite store (where run_agent.py persists them) and sum all component
     counts, not from SessionEntry (which the agent never writes)."""
     session_entry = SessionEntry(
         session_key=build_session_key(_make_source()),
@@ -95,13 +117,13 @@ async def test_status_command_reads_token_totals_from_session_db():
         total_tokens=0,  # SessionEntry never gets written to — always 0.
     )
     runner = _make_runner(session_entry)
-    runner._session_db._db.get_session.return_value = {
-        "input_tokens": 1000,
-        "output_tokens": 250,
-        "cache_read_tokens": 500,
-        "cache_write_tokens": 100,
-        "reasoning_tokens": 50,
-    }
+    runner.persistence.aio.sessions.get.return_value = _row(
+        input_tokens=1000,
+        output_tokens=250,
+        cache_read_tokens=500,
+        cache_write_tokens=100,
+        reasoning_tokens=50,
+    )
 
     result = await runner._handle_message(_make_event("/status"))
 
@@ -121,14 +143,14 @@ async def test_status_command_includes_live_agent_model_and_context():
         total_tokens=0,
     )
     runner = _make_runner(session_entry)
-    runner._session_db._db.get_session.return_value = {
-        "input_tokens": 1000,
-        "output_tokens": 250,
-        "cache_read_tokens": 0,
-        "cache_write_tokens": 0,
-        "reasoning_tokens": 0,
-        "model": "openai/gpt-test",
-    }
+    runner.persistence.aio.sessions.get.return_value = _row(
+        input_tokens=1000,
+        output_tokens=250,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        reasoning_tokens=0,
+        model="openai/gpt-test",
+    )
     running_agent = SimpleNamespace(
         model="openai/gpt-test",
         provider="openai",
@@ -159,29 +181,25 @@ async def test_status_command_uses_most_recent_persisted_model_route(tmp_path):
         chat_type="dm",
     )
     runner = _make_runner(session_entry)
-    db = SessionDB(db_path=tmp_path / "state.db")
-    runner._session_db = AsyncSessionDB(db)
+    runner.persistence = db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session("sess-1", "telegram", model="z-ai/glm-5.2")
-        db.update_token_counts(
-            "sess-1",
-            model="z-ai/glm-5.2",
-            billing_provider="nvidia",
-            billing_base_url="https://integrate.api.nvidia.com/v1/",
-            input_tokens=480,
+        seed_session(db, "sess-1", "telegram", model="z-ai/glm-5.2")
+        db.usage.queue_usage("sess-1", UsageDelta(
+            tokens=TokenCounts(input_tokens=480),
             api_call_count=48,
-        )
-        db.update_token_counts(
-            "sess-1",
-            model="upstage/solar-pro4:free",
-            billing_provider="nous",
-            billing_base_url="https://inference-api.nousresearch.com/v1/",
-            input_tokens=60,
+            route=BillingRoute(model="z-ai/glm-5.2", billing_provider="nvidia",
+                               billing_base_url="https://integrate.api.nvidia.com/v1/"),
+        ))
+        db.usage.queue_usage("sess-1", UsageDelta(
+            tokens=TokenCounts(input_tokens=60),
             api_call_count=6,
-        )
+            route=BillingRoute(model="upstage/solar-pro4:free", billing_provider="nous",
+                               billing_base_url="https://inference-api.nousresearch.com/v1/"),
+        ))
+        db.usage.flush_usage()
         # Reproduce the inconsistent legacy summary observed in #87227.
-        db.update_session_model("sess-1", "z-ai/glm-5.2")
-        db.update_session_billing_route(
+        db.sessions.update_model("sess-1", "z-ai/glm-5.2")
+        db.usage.set_billing_route(
             "sess-1",
             provider="nous",
             base_url="https://inference-api.nousresearch.com/v1/",
@@ -204,17 +222,15 @@ async def test_status_command_prefers_rehydrated_session_model_override(tmp_path
     runner = _make_runner(session_entry)
     runner.session_store = store
     runner._async_session_store = AsyncSessionStore(store)
-    db = SessionDB(db_path=tmp_path / "state.db")
-    runner._session_db = AsyncSessionDB(db)
+    runner.persistence = db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session(session_entry.session_id, "telegram", model="model-a")
-        db.update_token_counts(
-            session_entry.session_id,
-            model="model-a",
-            billing_provider="provider-a",
-            input_tokens=480,
+        seed_session(db, session_entry.session_id, "telegram", model="model-a")
+        db.usage.queue_usage(session_entry.session_id, UsageDelta(
+            tokens=TokenCounts(input_tokens=480),
             api_call_count=48,
-        )
+            route=BillingRoute(model="model-a", billing_provider="provider-a"),
+        ))
+        db.usage.flush_usage()
         result = SimpleNamespace(
             new_model="model-b",
             target_provider="provider-b",
@@ -224,6 +240,7 @@ async def test_status_command_prefers_rehydrated_session_model_override(tmp_path
             api_mode=None,
             request_overrides={},
             runtime_capabilities={},
+            alias_endpoint_applied=False,
         )
         switch_ctx = SimpleNamespace(
             session_key=session_entry.session_key,
@@ -292,14 +309,20 @@ async def test_status_command_resolves_window_of_session_only_model_switch():
 async def test_status_command_keeps_occupancy_only_for_unknown_model_window():
     """A model the resolver cannot size falls to DEFAULT_FALLBACK_CONTEXT; /status must not present
     that invented number as the window (a catalog-listed model of the same size still counts)."""
+    from agent.context_default_record import mark_context_defaulted, records_context_defaults
     from agent.model_metadata import DEFAULT_FALLBACK_CONTEXT
+
+    @records_context_defaults  # the resolver records that it defaulted; a catalog 256K below does not
+    def _unsized(model, base_url="", **_kwargs):
+        mark_context_defaulted()
+        return DEFAULT_FALLBACK_CONTEXT
 
     runner = _runner_with_session_override(
         {"model": "proxy-mystery-model", "provider": "custom:proxy", "base_url": "http://127.0.0.1:1/v1"},
         last_prompt_tokens=4_321,
     )
     with patch("gateway.run._load_gateway_config", return_value={}), patch(
-        "agent.model_metadata.get_model_context_length", return_value=DEFAULT_FALLBACK_CONTEXT
+        "agent.model_metadata.get_model_context_length", _unsized
     ):
         result = await runner._handle_message(_make_event("/status"))
     assert "**Context:** ~4,321 tokens" in result
@@ -307,7 +330,10 @@ async def test_status_command_keeps_occupancy_only_for_unknown_model_window():
 
     runner = _runner_with_session_override(
         {"model": "grok-4", "provider": "xai", "base_url": ""}, last_prompt_tokens=4_321)
+    # No real credential resolution inside the bounded lookup: a slow host must not hide the window.
     with patch("gateway.run._load_gateway_config", return_value={}), patch(
+        "gateway.run._resolve_runtime_agent_kwargs", return_value={}
+    ), patch(
         "agent.model_metadata.get_model_context_length", return_value=DEFAULT_FALLBACK_CONTEXT
     ):
         result = await runner._handle_message(_make_event("/status"))
@@ -316,8 +342,8 @@ async def test_status_command_keeps_occupancy_only_for_unknown_model_window():
 
 @pytest.mark.asyncio
 async def test_status_command_default_route_keeps_runtime_endpoint_and_context_pin():
-    """No /model switch and no resident agent (first /status after a restart): the winner is the
-    persisted route or the SessionDB row, which carry no endpoint of their own. The window must then
+    """No /model switch and no resident agent (first /status after a restart): when the winning
+    persisted route or session row carries no endpoint of its own, the window must
     be resolved against the default runtime route (custom base_url + key, ``model.context_length``
     pin intact) exactly as /context does, not against an empty endpoint that drops the pin."""
     config = {"model": {"default": "my-local-model", "provider": "custom",
@@ -336,8 +362,8 @@ async def test_status_command_default_route_keeps_runtime_endpoint_and_context_p
         )
         session_entry.last_prompt_tokens = 9_000
         runner = _make_runner(session_entry)
-        runner._session_db._db.get_session.return_value = session_row
-        runner._session_db._db.get_recent_session_model_route.return_value = persisted_route
+        runner.persistence.aio.sessions.get.return_value = _row(**session_row) if session_row else None
+        runner.persistence.aio.usage.recent_route.return_value = _route(**persisted_route) if persisted_route else None
 
         with patch("gateway.run._load_gateway_config", return_value=config), patch(
             "gateway.run._resolve_runtime_agent_kwargs", return_value=runtime
@@ -353,6 +379,192 @@ async def test_status_command_default_route_keeps_runtime_endpoint_and_context_p
         kwargs = lookup.call_args.kwargs
         assert (kwargs["base_url"], kwargs["api_key"], kwargs["config_context_length"]) == (
             runtime["base_url"], runtime["api_key"], 32_768)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_source", ["recent_usage", "session_row"])
+async def test_status_command_preserves_persisted_endpoint_in_source_profile(
+    tmp_path, monkeypatch, route_source,
+):
+    """A persisted endpoint must keep its own capacity and never receive the default route's key."""
+    from hermes_constants import get_hermes_home
+
+    root = tmp_path / ".hermes"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    endpoint_a, endpoint_b = "https://a.example/v1", "https://b.example/v1"
+    default_runtime = MagicMock(return_value={
+        "provider": "custom:proxy", "base_url": endpoint_a, "api_key": "key-only-for-a",
+    })
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs", default_runtime)
+    monkeypatch.setattr("hermes_cli.auth.resolve_provider", lambda *_: "custom:proxy")
+    lookup = MagicMock(side_effect=lambda _model, **kw: kw["config_context_length"] or 8_192)
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length", lookup)
+
+    # Real profile/config readers must still resolve current and legacy provider pins.
+    for i, (profile, capacity) in enumerate((("current", 65_536), ("legacy", 98_304), ("current", 65_536))):
+        home = root / "profiles" / profile
+        home.mkdir(parents=True, exist_ok=True)
+        config: dict = {"model": {"default": "proxy-model", "provider": "custom:proxy",
+                                  "base_url": endpoint_a, "context_length": 32_768}}
+        if profile == "current":
+            config["providers"] = {"proxy": {"api": endpoint_b, "context_length": capacity}}
+        else:
+            config["custom_providers"] = [
+                {"name": "proxy", "base_url": endpoint_b, "context_length": capacity}]
+        (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+        event = _make_event("/status")
+        event.source.profile = profile
+        session_id = f"sess-{profile}-{i}"
+        entry = SessionEntry(
+            session_key=build_session_key(event.source), session_id=session_id,
+            created_at=datetime.now(), updated_at=datetime.now(),
+            platform=Platform.TELEGRAM, chat_type="dm", last_prompt_tokens=9_000,
+        )
+        runner = _make_runner(entry)
+        runner.config.multiplex_profiles = True
+        runner.persistence = db = open_persistence(profile_scope(home=home))
+        try:
+            seed_session(db, session_id, "telegram", model="proxy-model")
+            if route_source == "recent_usage":
+                db.usage.queue_usage(session_id, UsageDelta(
+                    tokens=TokenCounts(input_tokens=1_000), api_call_count=1,
+                    route=BillingRoute(model="proxy-model", billing_provider="custom:proxy",
+                                       billing_base_url=endpoint_b),
+                ))
+                db.usage.flush_usage()
+                recent = db.usage.recent_route(session_id)
+                assert recent is not None and recent.route.billing_base_url == endpoint_b
+                # The older session summary must not replace the winning usage endpoint.
+                db.usage.set_billing_route(session_id, provider="custom:proxy", base_url=endpoint_a)
+            else:
+                db.usage.set_billing_route(session_id, provider="custom:proxy", base_url=endpoint_b)
+                assert db.usage.recent_route(session_id) is None
+                assert db.sessions.get(session_id).billing_base_url == endpoint_b
+
+            result = await runner._handle_status_command(event)
+
+            assert "**Model:** `proxy-model` (custom:proxy)" in result
+            assert f"/ {capacity:,} (" in result
+            assert "32,768" not in result
+            kwargs = lookup.call_args.kwargs
+            assert (kwargs["base_url"], kwargs["api_key"], kwargs["provider"]) == (
+                endpoint_b, "", "custom:proxy")
+            assert kwargs["config_context_length"] == capacity
+            assert get_hermes_home() == root
+        finally:
+            db.close()
+
+
+@pytest.mark.asyncio
+async def test_status_command_default_replacement_drops_stale_recorded_endpoint():
+    """A recorded route replaced by the chat's default must not keep the old route's endpoint:
+    the window is looked up on the default runtime route (its key and context pin), never on the
+    stale endpoint without credentials."""
+    config = {"model": {"default": "my-local-model", "provider": "custom",
+                        "base_url": "http://127.0.0.1:1/v1", "context_length": 32_768}}
+    runtime = {"model": "my-local-model", "provider": "custom",
+               "base_url": "http://127.0.0.1:1/v1", "api_key": "local-key"}
+    stale = {"model": "old-model", "billing_provider": "old-provider",
+             "billing_base_url": "https://old.example/v1"}
+    session_entry = SessionEntry(
+        session_key=build_session_key(_make_source()),
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+    session_entry.last_prompt_tokens = 9_000
+    runner = _make_runner(session_entry)
+    runner.persistence.aio.sessions.get.return_value = _row(**stale)
+    runner.persistence.aio.usage.recent_route.return_value = _route(**stale)
+    runner.session_store.get_model_override.return_value = None  # no /model pin: the default runs next
+
+    with patch("gateway.run._load_gateway_config", return_value=config), patch(
+        "gateway.run._resolve_runtime_agent_kwargs", return_value=runtime
+    ), patch(
+        "agent.model_metadata.get_model_context_length",
+        side_effect=lambda _model, **kw: kw["config_context_length"] or 8_192,
+    ) as lookup:
+        result = await runner._handle_message(_make_event("/status"))
+
+    assert "**Model:** `my-local-model` (custom)" in result
+    assert "**Context:** 9,000 / 32,768 (27%)" in result
+    kwargs = lookup.call_args.kwargs
+    assert (kwargs["base_url"], kwargs["api_key"], kwargs["config_context_length"]) == (
+        runtime["base_url"], runtime["api_key"], 32_768)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, capacity", [
+    pytest.param("timeout", None, id="timeout"),
+    pytest.param("cancel", None, id="cancellation"),
+    pytest.param("return", True, id="boolean"),
+    pytest.param("return", "65536", id="numeric-string"),
+    pytest.param("return", 65_536.5, id="float"),
+    pytest.param("return", -1, id="negative"),
+    pytest.param("return", 0, id="zero"),
+    pytest.param("return", None, id="missing"),
+    pytest.param("return", 65_536, id="positive-integer"),
+])
+async def test_status_command_optional_context_preserves_response(monkeypatch, outcome, capacity):
+    """Optional metadata cannot stall /status or turn invalid capacity into a fake limit."""
+    runner = _runner_with_session_override(
+        {"model": "proxy-model", "provider": "custom:proxy", "base_url": "https://b.example/v1"},
+        last_prompt_tokens=4_321,
+    )
+    runner.persistence.aio.sessions.get.return_value = _row(input_tokens=1_000, output_tokens=250)
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda *_a, **_k: {})
+    monkeypatch.setattr("hermes_cli.auth.resolve_provider", lambda *_: "custom:proxy")
+    started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def metadata_lookup(*_args, **_kwargs):
+        loop.call_soon_threadsafe(started.set)
+        try:
+            if outcome in {"timeout", "cancel"}:
+                release.wait(10)
+            return capacity
+        finally:
+            finished.set()
+
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length", metadata_lookup)
+    deadlines = []
+
+    async def observe_deadline(awaitable, timeout):
+        deadlines.append(timeout)
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+
+    # Observe only this module's time boundary; the real resolver, worker and cancellation run.
+    monkeypatch.setattr("gateway.slash_commands_status.asyncio", SimpleNamespace(
+        to_thread=asyncio.to_thread, wait_for=observe_deadline,
+    ))
+    task = asyncio.create_task(runner._handle_status_command(_make_event("/status")))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=6)
+        if outcome == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return
+        result = await asyncio.wait_for(task, timeout=6)
+        if outcome == "timeout":
+            assert deadlines == [3.0]
+        assert "**Lifetime tokens billed:** 1,250" in result
+        if type(capacity) is int and capacity > 0:
+            assert f"4,321 / {capacity:,}" in result
+        else:
+            assert "**Context:** ~4,321 tokens" in result
+            assert "4,321 /" not in result
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert await asyncio.to_thread(finished.wait, 6)
 
 
 @pytest.mark.asyncio
@@ -375,7 +587,7 @@ async def test_agents_command_reports_active_agents_and_processes(monkeypatch):
         get_activity_summary=lambda: {"seconds_since_activity": 0},
     )
     runner._running_agents[session_key] = running_agent
-    runner._running_agents_ts = {session_key: time.time() - 8}
+    runner._session_state(session_key).turn.started_ts = time.time() - 8
     runner._background_tasks = set()
 
     class _FakeRegistry:
@@ -389,7 +601,7 @@ async def test_agents_command_reports_active_agents_and_processes(monkeypatch):
                 }
             ]
 
-    monkeypatch.setattr("tools.process_registry.process_registry", _FakeRegistry())
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", _FakeRegistry())
 
     result = await runner._handle_message(_make_event("/agents"))
 
@@ -417,7 +629,7 @@ async def test_tasks_alias_routes_to_agents_command(monkeypatch):
         def list_sessions(self):
             return []
 
-    monkeypatch.setattr("tools.process_registry.process_registry", _FakeRegistry())
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", _FakeRegistry())
 
     result = await runner._handle_message(_make_event("/tasks"))
 
@@ -509,7 +721,7 @@ async def test_handle_message_stale_result_keeps_newer_generation_callback(monke
 
     async def _stale_result(**kwargs):
         # Simulate a newer run claiming the callback slot before the stale run unwinds.
-        runner._session_run_generation[session_key] = 2
+        runner._session_state(session_key).persistent.run_generation = 2
         adapter._post_delivery_callbacks[session_key] = (2, lambda: None)
         return {
             "final_response": "late reply",
@@ -604,6 +816,7 @@ async def test_profile_command_reports_source_stamped_profile(monkeypatch, tmp_p
     hermes_home = tmp_path / ".hermes"
     profile_home = hermes_home / "profiles" / "milo"
     profile_home.mkdir(parents=True)
+    (profile_home / "config.yaml").write_text("{}\n")  # identity marker: a bare dir is not a profile
 
     session_entry = SessionEntry(
         session_key=build_session_key(_make_source()),
@@ -623,7 +836,14 @@ async def test_profile_command_reports_source_stamped_profile(monkeypatch, tmp_p
     result = await runner._handle_profile_command(event)
 
     assert "**Profile:** `milo`" in result
-    assert f"**Home:** `{profile_home}`" in result
+    # The reply renders display_hermes_home() for the routed profile, which abbreviates a home
+    # under $HOME to ``~/…``; compare against the same rendering rather than the raw path.
+    from gateway.run import _profile_runtime_scope
+    from hermes_constants import display_hermes_home
+
+    with _profile_runtime_scope(profile_home):
+        expected_home = display_hermes_home()
+    assert f"**Home:** `{expected_home}`" in result
 
 
 # ── /context command tests ────────────────────────────────────────────────
@@ -643,7 +863,7 @@ async def test_context_command_keeps_configured_window_without_resident_agent():
     )
     session_entry.last_prompt_tokens = 66_570
     runner = _make_runner(session_entry)
-    runner._session_db._db.get_session.return_value = {"model": model}
+    runner.persistence.aio.sessions.get.return_value = _row(model=model)
 
     config = {
         "model": {
