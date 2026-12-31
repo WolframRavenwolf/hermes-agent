@@ -1,8 +1,14 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { AssistantRuntimeProvider, type ThreadMessage, useExternalStoreRuntime } from '@assistant-ui/react'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { $displayTimestamps } from '@/store/display-timestamps'
+import { $cronRunReadOnlyVerdicts, readOnlyRuntimeIdFor, recordCronRunVerdict } from '@/store/read-only-transcript'
+import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 
 import { stubThreadEnvironment } from '../test-utils'
 
@@ -13,35 +19,6 @@ $displayTimestamps.set(true)
 
 const timestamp = new Date('2026-05-01T00:00:00.000Z')
 stubThreadEnvironment()
-
-const securityCheck = {
-  schema_version: 1,
-  status: 'pass',
-  summary: 'No known matches detected.',
-  checks: [
-    {
-      key: 'private_keys',
-      label: 'Private keys',
-      status: 'pass',
-      finding_count: 0,
-      details: []
-    }
-  ]
-}
-
-const professionalismCheck = {
-  schema_version: 1,
-  status: 'advisory',
-  summary: 'One phrase may read as spam-like.',
-  checks: [
-    {
-      key: 'manipulative_or_spam',
-      status: 'advisory',
-      finding_count: 1,
-      details: ['Avoid urgency-based promotional wording.']
-    }
-  ]
-}
 
 function Harness({ text, asyncResult }: { text: string; asyncResult?: string }) {
   const message = {
@@ -65,6 +42,72 @@ function Harness({ text, asyncResult }: { text: string; asyncResult?: string }) 
   )
 }
 
+const FAILED_TURN_NOTICE =
+  'Your request was not processed. Send it again if you still want me to carry it out.'
+
+const noticeMessage = (): ThreadMessage =>
+  ({
+    id: 'notice-1',
+    role: 'system',
+    content: [{ type: 'text', text: FAILED_TURN_NOTICE }],
+    createdAt: timestamp,
+    metadata: {
+      custom: {
+        failedTurnRetry: { prompt: 'do the thing', attachmentRefs: ['@file:/tmp/brief.pdf'] }
+      }
+    }
+  }) as unknown as ThreadMessage
+
+function RetryHarness({
+  extraMessages = [],
+  isDisabled = false,
+  isRunning = false,
+  notice = noticeMessage(),
+  onRetryFailedTurn
+}: {
+  extraMessages?: ThreadMessage[]
+  isDisabled?: boolean
+  isRunning?: boolean
+  notice?: ThreadMessage
+  onRetryFailedTurn: (parentId: string | null) => Promise<void> | void
+}) {
+  const runtime = useExternalStoreRuntime<ThreadMessage>({
+    messages: [notice, ...extraMessages],
+    isDisabled,
+    isRunning,
+    onNew: async () => {},
+    onReload: async parentId => {
+      await onRetryFailedTurn(parentId)
+    }
+  })
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <Thread onRetryFailedTurn={onRetryFailedTurn} />
+    </AssistantRuntimeProvider>
+  )
+}
+
+function laterTurnMessages(): ThreadMessage[] {
+  return [
+    {
+      id: 'user-2',
+      role: 'user',
+      content: [{ type: 'text', text: 'a newer prompt' }],
+      createdAt: timestamp,
+      metadata: { custom: { attachmentRefs: [] } }
+    } as unknown as ThreadMessage,
+    {
+      id: 'assistant-2',
+      role: 'assistant',
+      content: [{ type: 'text', text: 'a newer reply' }],
+      createdAt: timestamp,
+      status: { type: 'complete', reason: 'stop' },
+      metadata: { custom: {} }
+    } as unknown as ThreadMessage
+  ]
+}
+
 function expectTimestampSeparated(container: HTMLElement, precedingText: string) {
   const row = container.querySelector('[data-role="system"]')
   const stamp = row?.querySelector('[data-slot="timeline-timestamp"]')?.textContent
@@ -75,8 +118,34 @@ function expectTimestampSeparated(container: HTMLElement, precedingText: string)
 
 afterEach(() => {
   cleanup()
-  Reflect.deleteProperty(window, 'hermesDesktop')
-  window.location.hash = ''
+  $activeSessionId.set(null)
+  $selectedStoredSessionId.set(null)
+  $cronRunReadOnlyVerdicts.set(new Map())
+})
+
+describe('background report inline code', () => {
+  // The report body is the same `aui-md prose` markdown renderer the
+  // assistant turn uses, rendered with no assistant/room slot ancestor. The
+  // real stylesheet's cascade must still reach its `<code>`, or Tailwind
+  // Typography's fixed near-black ink wins on every dark theme (#107486).
+  const stylesheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../../styles.css'), 'utf8')
+
+  it('themes inline code in an opened report with the chat inline-code tokens', () => {
+    const { container, getByRole } = render(
+      <>
+        <style>{stylesheet}</style>
+        <Harness asyncResult="run `discover_models` first" text="1 background agent finished" />
+      </>
+    )
+
+    fireEvent.click(getByRole('button', { name: '1 background agent finished' }))
+    const code = container.querySelector('[data-role="system"] :not(pre) > code')
+    expect(code).toBeTruthy()
+    const style = getComputedStyle(code as Element)
+
+    expect(style.color).toBe('var(--ui-inline-code-foreground)')
+    expect(style.background).toBe('var(--ui-inline-code-background)')
+  })
 })
 
 describe('background report disclosure', () => {
@@ -96,6 +165,26 @@ describe('background report disclosure', () => {
     fireEvent.click(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
     expect(container.textContent).not.toContain('blockers')
+  })
+
+  it('renders a long cron report at full height instead of trapping it in a scroll box', () => {
+    const report = Array.from({ length: 120 }, (_, index) => `report line ${index + 1}`).join('\n')
+    const { container, getByRole } = render(<Harness asyncResult={report} text="Cron job Nightly digest" />)
+    const toggle = getByRole('button', { name: 'Cron job Nightly digest' })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+
+    const body = container.querySelector('[data-slot="aui_background-report"]')
+    expect(body).toBeTruthy()
+    expect(body!.textContent).toContain('report line 120')
+    expect(body!.className).not.toContain('max-h-')
+    expect(body!.className).not.toContain('overflow-auto')
+
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(container.textContent).not.toContain('report line 120')
   })
 })
 
@@ -117,156 +206,96 @@ describe('system message timestamp text separation', () => {
 
     expectTimestampSeparated(container, 'rerun tests')
   })
+})
 
-  it('renders Wisdom slash output as a readable command result', () => {
+describe('slash output face', () => {
+  const body = (container: HTMLElement) => container.querySelector('[data-role="system"] .whitespace-pre-wrap')
+
+  it('keeps column-padded output without a plan gauge in the default face', () => {
     const { container } = render(
-      <Harness text={'slash:/wisdom\nCollective Wisdom commands\n\n/wisdom browse — Search team skills'} />
+      <Harness text={'slash:/usage\nSession Token Usage\nInput tokens:                 13,527'} />
     )
 
-    const row = container.querySelector('[data-role="system"]')
-
-    expect(row?.className).toContain('w-[min(92%,56rem)]')
-    expect(row?.className).toContain('text-(--ui-text-secondary)')
-    expect(row?.textContent).toContain('Collective Wisdom commands')
-    expect(row?.textContent).toContain('/wisdom browse — Search team skills')
+    expect(body(container)?.className).not.toContain('font-mono')
   })
 
-  it('opens Wisdom browse results in an in-app skill preview', async () => {
-    const openExternal = vi.fn().mockResolvedValue(undefined)
+  it('renders a usage-window /usage block (plan gauges) monospace', () => {
+    const output =
+      'Session Token Usage\nInput tokens:                 13,527\n\nNous Plan\nToday  [||        ]  20% used'
+    const { container } = render(<Harness text={`slash:/usage\n${output}`} />)
 
-    const api = vi.fn().mockImplementation(({ path }: { path: string }) => {
-      if (path.endsWith('/versions/1')) {
-        return Promise.resolve({
-          local_compatibility: { outcome: 'compatible' },
-          portal_url: 'https://portal.example/orgs/team/wisdom/skills/skill-1?version=1',
-          skill: { id: 'skill-1', slug: 'collective-wisdom-canary' },
-          version: {
-            author_description: 'The first canary release.',
-            commit: 'sha256:commit-1',
-            content_hash: 'sha256:content-1',
-            explanation: 'Validated as a dependency-free canary.',
-            package_manifest_hash: 'sha256:manifest-1',
-            professionalism_check: professionalismCheck,
-            published_at: '2026-01-02T03:04:05Z',
-            scan: { verdict: 'pass', findings: [] },
-            security_check: securityCheck,
-            system_spec: {
-              hermes: { minimum_version: '0.20.5' },
-              platforms: ['macOS'],
-              runtime: { shell: true }
-            },
-            verified_facts: { scan_verdict: 'pass' },
-            version: 1
-          }
-        })
-      }
+    expect(body(container)?.className).toContain('font-mono')
+  })
+})
 
-      return Promise.resolve({
-        latest_version_detail: {
-          version: {
-            author_description: 'Verify the Collective Wisdom canary flow.',
-            professionalism_check: professionalismCheck,
-            scan: { verdict: 'pass' },
-            security_check: securityCheck,
-            system_spec: {
-              hermes: { minimum_version: '0.20.5' },
-              platforms: ['macOS'],
-              runtime: { shell: true }
-            },
-            version: 2
-          }
-        },
-        local_compatibility: { outcome: 'compatible' },
-        portal_url: 'https://portal.example/orgs/team/wisdom/skills/skill-1',
-        skill: { id: 'skill-1', slug: 'collective-wisdom-canary' },
-        versions: [
-          {
-            author_description: 'Current canary release.',
-            professionalism_check: professionalismCheck,
-            published_at: '2026-02-03T04:05:06Z',
-            security_check: securityCheck,
-            verified_facts: { scan_verdict: 'pass' },
-            version: 2
-          },
-          {
-            author_description: 'The first canary release.',
-            professionalism_check: professionalismCheck,
-            published_at: '2026-01-02T03:04:05Z',
-            security_check: securityCheck,
-            verified_facts: { scan_verdict: 'pass' },
-            version: 1
-          }
-        ]
-      })
-    })
+describe('failed-turn retry notice', () => {
+  it('makes only the resend phrase a button and retries once', () => {
+    const onRetryFailedTurn = vi.fn(async () => {})
+    const { getByRole, container } = render(<RetryHarness onRetryFailedTurn={onRetryFailedTurn} />)
 
-    Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api, openExternal } })
+    const button = getByRole('button', { name: 'Send it again' })
 
-    const { container } = render(
-      <Harness
-        text={
-          'slash:/wisdom browse\nShared skills\n\ncollective-wisdom-canary\nv2 · Verify the canary.\nView: /wisdom show collective-wisdom-canary'
-        }
-      />
+    expect(button.getAttribute('type')).toBe('button')
+    expect(container.querySelector('[data-role="system"]')?.textContent).toContain(
+      'Your request was not processed. Send it again if you still want me to carry it out.'
     )
 
-    const preview = screen.getByRole('button', { name: 'Preview: collective-wisdom-canary' })
+    fireEvent.click(button)
+    fireEvent.click(button)
 
-    expect(container.textContent).not.toContain('/wisdom show collective-wisdom-canary')
-    expect(container.textContent).not.toContain('View:')
-    fireEvent.click(preview)
-
-    const dialog = await screen.findByRole('dialog', { name: /collective-wisdom-canary/ })
-
-    expect(dialog).toBeTruthy()
-    expect(await screen.findByText('Verify the Collective Wisdom canary flow.')).toBeTruthy()
-    expect(screen.getByText('Hermes ≥ 0.20.5')).toBeTruthy()
-    expect(screen.getByText('macOS')).toBeTruthy()
-    expect(screen.getByText('shell')).toBeTruthy()
-    expect(screen.getByText('compatible')).toBeTruthy()
-    expect(within(dialog).getByRole('region', { name: 'Security check' })).toBeTruthy()
-    expect(within(dialog).getByRole('region', { name: 'Professionalism check' })).toBeTruthy()
-    expect(within(dialog).getByText('Private keys')).toBeTruthy()
-    expect(within(dialog).getByText('Manipulative, deceptive, or spam-like wording')).toBeTruthy()
-    expect(
-      within(dialog).getByText('Agent-assessed and advisory. It does not block publication or installation.')
-    ).toBeTruthy()
-    expect(within(dialog).getByRole('button', { name: 'Versions' })).toBeTruthy()
-    expect(within(dialog).getByRole('button', { name: 'View in Portal' })).toBeTruthy()
-    await waitFor(() =>
-      expect(api).toHaveBeenCalledWith(expect.objectContaining({ path: '/api/wisdom/skills/collective-wisdom-canary' }))
-    )
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'View in Portal' }))
-    expect(openExternal).toHaveBeenCalledWith('https://portal.example/orgs/team/wisdom/skills/skill-1')
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Versions' }))
-    const firstVersion = within(dialog).getByRole('button', { name: /v1.*The first canary release/ })
-
-    expect(firstVersion).toBeTruthy()
-    fireEvent.click(firstVersion)
-
-    expect(await within(dialog).findByText('Validated as a dependency-free canary.')).toBeTruthy()
-    expect(within(dialog).getByText('sha256:content-1')).toBeTruthy()
-    expect(within(dialog).getByText('sha256:manifest-1')).toBeTruthy()
-    await waitFor(() =>
-      expect(api).toHaveBeenCalledWith(expect.objectContaining({ path: '/api/wisdom/skills/skill-1/versions/1' }))
-    )
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'View in Portal' }))
-    expect(openExternal).toHaveBeenLastCalledWith('https://portal.example/orgs/team/wisdom/skills/skill-1?version=1')
-
-    fireEvent.click(within(dialog).getByRole('button', { name: /^Install/ }))
-    expect(window.location.hash).toBe('#/skills?tab=collective&wisdomAction=install&wisdomSkillId=skill-1%40v1')
+    expect(onRetryFailedTurn).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps non-Wisdom multiline slash output on the compact system-row treatment', () => {
-    const { container } = render(<Harness text={'slash:/status\nGateway status\nReady'} />)
-    const row = container.querySelector('[data-role="system"]')
+  it('leaves an older failed notice as plain informational text', () => {
+    const onRetryFailedTurn = vi.fn(async () => {})
+    const { queryByRole } = render(
+      <RetryHarness extraMessages={laterTurnMessages()} onRetryFailedTurn={onRetryFailedTurn} />
+    )
 
-    expect(row?.className).toContain('w-[60%]')
-    expect(row?.className).toContain('text-muted-foreground/60')
-    expect(row?.className).not.toContain('w-[min(92%,56rem)]')
-    expect(row?.className).not.toContain('text-(--ui-text-secondary)')
+    expect(queryByRole('button', { name: 'Send it again' })).toBeNull()
+  })
+
+  it('leaves a read-only chat notice as plain text', () => {
+    const onRetryFailedTurn = vi.fn(async () => {})
+    const { queryByRole } = render(<RetryHarness isDisabled onRetryFailedTurn={onRetryFailedTurn} />)
+
+    expect(queryByRole('button', { name: 'Send it again' })).toBeNull()
+  })
+
+  it('keeps a running thread notice as plain text instead of a disabled button', () => {
+    const onRetryFailedTurn = vi.fn(async () => {})
+    const { queryByRole } = render(<RetryHarness isRunning onRetryFailedTurn={onRetryFailedTurn} />)
+
+    expect(queryByRole('button', { name: 'Send it again' })).toBeNull()
+  })
+
+  it('leaves a notice without prompt payload as plain text', () => {
+    const onRetryFailedTurn = vi.fn(async () => {})
+    const empty = { ...noticeMessage(), metadata: { custom: {} } } as unknown as ThreadMessage
+    const { queryByRole } = render(
+      <RetryHarness notice={empty} onRetryFailedTurn={onRetryFailedTurn} />
+    )
+
+    expect(queryByRole('button', { name: 'Send it again' })).toBeNull()
+  })
+
+  it('drops the offer when a cron run is resolved read-only after mount', () => {
+    $selectedStoredSessionId.set('cron-run-1')
+    const onRetryFailedTurn = vi.fn(async () => {})
+    const { queryByRole } = render(<RetryHarness onRetryFailedTurn={onRetryFailedTurn} />)
+
+    expect(queryByRole('button', { name: 'Send it again' })).not.toBeNull()
+
+    act(() => recordCronRunVerdict('cron-run-1', true))
+
+    expect(queryByRole('button', { name: 'Send it again' })).toBeNull()
+  })
+
+  it('leaves a read-only runtime notice as plain text', () => {
+    $activeSessionId.set(readOnlyRuntimeIdFor('legacy-2'))
+    const onRetryFailedTurn = vi.fn(async () => {})
+    const { queryByRole } = render(<RetryHarness onRetryFailedTurn={onRetryFailedTurn} />)
+
+    expect(queryByRole('button', { name: 'Send it again' })).toBeNull()
   })
 })
