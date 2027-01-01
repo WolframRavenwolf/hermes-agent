@@ -1128,10 +1128,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "language": "",  # blank = inherit stt.language; set "en", "es", ... to force
         },
         "openai": {
-            # whisper-1, gpt-4o-mini-transcribe, gpt-4o-transcribe, gpt-transcribe
-            "model": "whisper-1",
+            "model": "whisper-1",  # whisper-1, gpt-4o-mini-transcribe, gpt-4o-transcribe, gpt-transcribe
             "streaming_model": "gpt-live-transcribe",  # stt.streaming; the one model with mid-utterance deltas
             "language": "",  # blank = inherit stt.language; set "en", "es", ... to force
+            "prompt": "", "keywords": "",  # native gpt-transcribe: prompt override and one term or JSON list
             "timeout": 60,  # seconds; allow self-hosted backends time to cold-start
             "max_retries": 1,  # OpenAI SDK transport retries
         },
