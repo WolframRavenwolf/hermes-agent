@@ -1079,6 +1079,9 @@ def _resolve_explicit_runtime(*, provider: str, requested_provider: str, model_c
         return None
     if not explicit_api_key and not explicit_base_url:
         return None
+    # A saved URL alone must not trigger the explicit resolver's OAuth refresh.
+    if _STORED_LOGINS_ONLY.get() and not explicit_api_key and provider in ("anthropic", "openai-codex", "nous", "qwen-oauth"):
+        return None
     resolver = _EXPLICIT_RESOLVERS.get(provider)
     if resolver is not None:
         return resolver(requested_provider, model_cfg, explicit_api_key, explicit_base_url, target_model)
@@ -1546,6 +1549,19 @@ def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, targe
                                     target_model=target_model)
     yield _resolve_from_pool(provider, requested_provider, model_cfg, explicit_api_key, explicit_base_url, target_model)
     if _STORED_LOGINS_ONLY.get():
+        bare = requested_provider == provider == "custom" and model_cfg.get("base_url")
+        mirror = requested_provider == provider == "openrouter" and not _openrouter_should_use_pool(
+            requested_provider, model_cfg, explicit_api_key, explicit_base_url)
+        if bare or mirror:
+            # Bare endpoints and mirrors have their own credential path outside the provider pool.
+            yield _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url)
+        if provider == "bedrock" and requested_provider != "auto":
+            # An explicit Bedrock route relies on the SDK's ambient credential chain. A status
+            # preview only needs its address and must never ask the instance metadata service.
+            from hermes_cli.runtime_provider_backends import _bedrock_endpoint
+            model = str(target_model or model_cfg.get("default") or "").strip()
+            region, url = _bedrock_endpoint(load_config().get("bedrock", {}), model)
+            yield _runtime(provider, "bedrock_converse", url, "aws-sdk", region=region, requested_provider=requested_provider)
         raise AuthError(f"No stored login for '{provider}' is ready to use.", provider=provider, code="missing_credentials")
     swallowed_auth_error = None
     if provider in _OAUTH_RUNTIME_PROVIDERS:

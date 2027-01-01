@@ -50,13 +50,19 @@ def _configured_key(model_cfg: dict[str, Any], base_url: str) -> str:
     return (_named_entry_probe_key(rp, entry, base_url) or "") if entry else ""
 
 
-def _configured_headers(cfg: dict[str, Any], model_cfg: dict[str, Any], base_url: str) -> dict[str, str]:
+def model_probe_headers(model_cfg: dict[str, Any], base_url: str) -> dict[str, str]:
+    """Headers declared by the primary model block, without URL-matched sibling entries."""
     headers: dict[str, str] = {}
     if _is_model_base_url(model_cfg, base_url):
         for name in ("default_headers", "extra_headers"):
             block = model_cfg.get(name)
             if isinstance(block, dict):
                 headers.update({str(k): str(v) for k, v in block.items() if v is not None})
+    return headers
+
+
+def _configured_headers(cfg: dict[str, Any], model_cfg: dict[str, Any], base_url: str) -> dict[str, str]:
+    headers = model_probe_headers(model_cfg, base_url)
     headers.update(get_custom_provider_extra_headers(base_url, config=cfg))
     return headers
 
@@ -137,6 +143,10 @@ def probe_headers(api_key: object, base_url: str) -> dict[str, str]:
 
 def probe_memo_key(normalized: str, api_key: object) -> tuple[str, str]:
     """``endpoint_memo_key`` for the auth a probe of *normalized* sends; configured headers get their own slot."""
-    url, slot = endpoint_memo_key(normalized, api_key)
-    headers = _resolve(normalized)[1] if normalized else {}
+    if isinstance(api_key, ProbeAuth):
+        url, slot = endpoint_memo_key(normalized, api_key.api_key)
+        headers = api_key.headers
+    else:
+        url, slot = endpoint_memo_key(normalized, api_key)
+        headers = _resolve(normalized)[1] if normalized else {}
     return (url, f"{slot}|h:{fingerprint_secret_value(repr(sorted(headers.items())))}") if headers else (url, slot)

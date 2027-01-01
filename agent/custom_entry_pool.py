@@ -39,7 +39,8 @@ def row_owned_by_entry(row: Any, entry: Any) -> bool:
     return _is_manual_source(source) or source in own_env
 
 
-def entry_scoped_pool(pool: Any, pool_key: str, entry: Optional[dict[str, Any]], base_url: Optional[str] = None) -> Any:
+def entry_scoped_pool(pool: Any, pool_key: str, entry: Optional[dict[str, Any]], base_url: Optional[str] = None,
+                      *, persist_binding: bool = True) -> Any:
     """The rows of ``pool`` the custom ``entry`` may send to ``base_url`` (default: the entry's own
     address). Every acquisition of a custom entry's pool goes through here.
 
@@ -59,7 +60,7 @@ def entry_scoped_pool(pool: Any, pool_key: str, entry: Optional[dict[str, Any]],
     if pool is None or not isinstance(entry, dict):
         return pool
     target = str(base_url or entry.get("base_url") or "").strip()
-    bind_unrecorded_rows(pool, str(entry.get("base_url") or "").strip())
+    bind_unrecorded_rows(pool, str(entry.get("base_url") or "").strip(), persist=persist_binding)
     whole = str(pool_key or "").startswith(CUSTOM_POOL_PREFIX) or not entry_declares_credential(entry)
     own = _own_seeded_sources(entry)
     rows = pool.entries()
@@ -145,7 +146,7 @@ def recorded_address(row: Any, pool_key: Optional[str]) -> str:
     return str(getattr(row, "base_url", "") or "").strip() or (builtin_pool_address(pool_key) or "")
 
 
-def bind_unrecorded_rows(pool: Any, base_url: str) -> list[Any]:
+def bind_unrecorded_rows(pool: Any, base_url: str, *, persist: bool = True) -> list[Any]:
     """Record ``base_url`` on the pool's manual rows that recorded no address (``hermes auth add``
     and dashboard rows written before writers recorded one): the key was entered while the entry
     pointed there. Persisted once when the active store owns the rows, so a later edit of the
@@ -161,7 +162,7 @@ def bind_unrecorded_rows(pool: Any, base_url: str) -> list[Any]:
                if _is_manual_source(str(row.source or "")) and not str(row.base_url or "").strip()]
     for row in unbound:
         pool._replace_entry(row, replace(row, base_url=base_url.rstrip("/")))
-    if unbound and _profile_owns_pool_provider(pool.provider):
+    if persist and unbound and _profile_owns_pool_provider(pool.provider):
         pool._persist()
     return unbound
 

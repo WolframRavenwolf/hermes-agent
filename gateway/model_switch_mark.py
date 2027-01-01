@@ -35,16 +35,23 @@ def mark_switch(runner: Any, session_key: str, source: Any = None) -> None:
         logger.warning("Could not record the model switch of %s", session_key, exc_info=True)
 
 
-def switch_unanswered(runner: Any, session_key: Optional[str], failed_route: Any) -> bool:
-    """Whether a person switched this chat's model, nothing has answered it since, and *failed_route* (``(model,
-    provider, address)``) is not the route that had. False when that cannot be told (blocking)."""
+def switch_state(runner: Any, session_key: Optional[str]) -> tuple[Optional[list], bool]:
+    """The route before a pending switch, or whether a marked switch has been answered (blocking)."""
     try:
         store = runner.session_store
-        mark = store.get_session_metadata(session_key, _KEY) if session_key and failed_route else None
-        if not mark or mark != _last_answer(store, session_key):
-            return False
-        model, provider, address = failed_route
-        return [model, provider or "", (address or "").rstrip("/")] != mark[:3]
-    except Exception:  # health: allow BLE001 -- the person still gets the reply, and the chat resets as any other
+        mark = store.get_session_metadata(session_key, _KEY) if session_key else None
+        if isinstance(mark, list) and len(mark) == 4:
+            if mark == (latest := _last_answer(store, session_key)):
+                return mark[:3], False
+            return None, latest is not None
+    except Exception:  # health: allow BLE001 -- an unreadable mark leaves the normal session behavior in place
         logger.warning("Could not read the model switch of %s", session_key, exc_info=True)
+    return None, False
+
+
+def switch_unanswered(runner: Any, session_key: Optional[str], failed_route: Any) -> bool:
+    """Whether the failed route differs from the one that answered before a still-pending switch."""
+    if not failed_route or not (previous := switch_state(runner, session_key)[0]):
         return False
+    model, provider, address = failed_route
+    return [model, provider or "", (address or "").rstrip("/")] != previous
