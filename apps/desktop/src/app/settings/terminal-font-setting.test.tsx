@@ -8,6 +8,7 @@ import { TerminalFontSetting } from './terminal-font-setting'
 
 const mocks = vi.hoisted(() => ({
   cache: vi.fn(),
+  configUpdatedAt: 1,
   loadedConfig: {} as Record<string, unknown>,
   notifyError: vi.fn(),
   profileSwitch: null as null | (() => void),
@@ -21,6 +22,7 @@ vi.mock('@/hermes', () => ({
 vi.mock('@/i18n', () => ({
   useI18n: () => ({
     t: {
+      common: { suggestions: 'Suggestions' },
       settings: {
         appearance: {
           terminalFontDesc: 'Choose an installed font.',
@@ -41,7 +43,7 @@ vi.mock('@/store/notifications', () => ({
 
 vi.mock('../hooks/use-config-record', () => ({
   setHermesConfigCache: (config: Record<string, unknown>) => mocks.cache(config),
-  useHermesConfigRecord: () => ({ data: mocks.loadedConfig })
+  useHermesConfigRecord: () => ({ data: mocks.loadedConfig, dataUpdatedAt: mocks.configUpdatedAt })
 }))
 
 vi.mock('../hooks/use-on-profile-switch', () => ({
@@ -61,6 +63,7 @@ async function flushAutosave() {
 describe('TerminalFontSetting', () => {
   beforeEach(() => {
     vi.useFakeTimers()
+    mocks.configUpdatedAt = 1
     mocks.loadedConfig = {
       display: { skin: 'hermes' },
       terminal: { backend: 'local', cwd: '/workspace', font_family: '' }
@@ -134,8 +137,9 @@ describe('TerminalFontSetting', () => {
     expect(mocks.notifyError).toHaveBeenCalledWith(expect.any(Error), 'Autosave failed')
   })
 
-  it('drops the prior profile font and reseeds from the next profile', () => {
-    mocks.loadedConfig = { terminal: { font_family: 'MesloLGS NF' } }
+  it('drops the prior profile font and reseeds after a refetch reuses its cached record', () => {
+    const sharedConfig = { terminal: { font_family: 'MesloLGS NF' } }
+    mocks.loadedConfig = sharedConfig
     const view = render(<TerminalFontSetting />)
 
     expect($terminalFontFamily.get()).toBe('MesloLGS NF')
@@ -143,10 +147,10 @@ describe('TerminalFontSetting', () => {
     expect($terminalFontFamily.get()).toBe('')
     expect((screen.getByRole('combobox', { name: 'Terminal Font' }) as HTMLInputElement).disabled).toBe(true)
 
-    mocks.loadedConfig = { terminal: { font_family: 'Hack Nerd Font' } }
+    mocks.configUpdatedAt = 2
     view.rerender(<TerminalFontSetting />)
 
-    expect((screen.getByRole('combobox', { name: 'Terminal Font' }) as HTMLInputElement).value).toBe('Hack Nerd Font')
-    expect($terminalFontFamily.get()).toBe('Hack Nerd Font')
+    expect((screen.getByRole('combobox', { name: 'Terminal Font' }) as HTMLInputElement).value).toBe('MesloLGS NF')
+    expect($terminalFontFamily.get()).toBe('MesloLGS NF')
   })
 })
