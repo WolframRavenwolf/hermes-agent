@@ -2652,13 +2652,15 @@ def _is_wrong_prefix_suggestion(key: str, suggestion: Optional[str]) -> bool:
 
 
 def _coerce_config_set_value(key: str, value: str) -> Any:
-    """Auto-coerce a ``hermes config set`` string to bool/None/int/float/list/dict.
-    String-typed settings (per ``DEFAULT_CONFIG``) are preserved verbatim so enum members such as
-    ``approvals.mode="off"`` never become booleans. List/mapping literals are parsed so
-    isinstance-gated readers see real structures; the trigger is conservative.
-    Bare ``model`` is the exception: its string default is the model-id shorthand, so a structured
-    literal there is parsed for the section guard to gate instead of riding into model.default
-    as a bogus id (#131435). ``${VAR}`` references share the parsing (:func:`parse_setting_text`)."""
+    """Keep string settings literal (e.g. ``approvals.mode=off``), but parse structured ``model``
+    for the section guard (#131435). Other types share :func:`parse_setting_text` with ``${VAR}``."""
+    if key == "stt.openai.keywords":
+        from speech.transcription.cloud import _decode_transcription_keywords
+        try:
+            terms = _decode_transcription_keywords(value)
+            return terms if value.lstrip().startswith("[") else value
+        except ValueError as exc:
+            _exit_invalid(f"✗ {exc} - nothing was written.")
     default = _default_value_for_key(key)
     if isinstance(default, str) and _legacy_boolean_word(key, value) is None and not (
             key == "model" and _looks_structured_value(value)):
@@ -2693,15 +2695,15 @@ _SCALAR_AS_ONE_ITEM_LIST_KEYS = frozenset({"agent.disabled_toolsets", "skills.di
 
 
 def _expected_container_type(key: str, user_config: dict[str, Any]) -> Optional[str]:
-    """``"list"`` / ``"mapping"`` when the schema (``DEFAULT_CONFIG``, the known-container table,
-    or the value already on disk) fixes *key* to a container; ``None`` for scalars and open paths.
-    A single-segment key that is a mapping *section* in the schema skips the lookup: replacing a
-    whole section is ``_guard_section_overwrite``'s call (``--force``, the bare ``model`` shorthand)."""
+    """Return the container type fixed by schema, known keys or disk, else ``None``.
+    Top-level mapping sections defer to ``_guard_section_overwrite`` (``--force``, bare ``model``)."""
     parts = _split_key_path(key)
     schema_node = cfg_get(DEFAULT_CONFIG, *parts)
     if len(parts) == 1 and isinstance(schema_node, dict):
         schema_node = None
     existing = _get_nested(user_config, key)
+    if key == "stt.openai.keywords" and isinstance(existing, (str, list)):
+        return None  # A single term, a list and an empty string are interchangeable here.
     for node in (schema_node, _KNOWN_CONTAINER_TYPES.get(key), existing):
         if isinstance(node, dict) or node == "mapping":
             return "mapping"
@@ -2711,11 +2713,9 @@ def _expected_container_type(key: str, user_config: dict[str, Any]) -> Optional[
 
 
 def _refuse_container_type_mismatch(key: str, value: Any, user_config: dict[str, Any], force: bool) -> Any:
-    """Hard guardrail: never store a value of the wrong shape where the schema wants a list or a
-    mapping — every reader would ignore it while ``config get`` echoed it back. ``--force`` keeps
-    its documented meaning (replace a whole mapping section); a non-list in a list slot is never
-    readable, so it has no override. Returns the value to store: a bare name for a
-    ``parse_config_string_list``-read slot becomes a one-item list."""
+    """Reject wrong-shaped containers that readers would ignore despite ``config get`` echoing them.
+    ``--force`` permits replacing a mapping section, never a list with a non-list.
+    For ``parse_config_string_list`` slots, return a bare name as a one-item list."""
     expected = _expected_container_type(key, user_config)
     if expected is None:
         return value
