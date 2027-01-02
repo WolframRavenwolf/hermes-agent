@@ -42,6 +42,17 @@ def gated_server():
         server.shutdown()
 
 
+def test_probe_cache_follows_selected_account():
+    from agent.model_metadata_auth import ProbeAuth, probe_memo_key
+
+    url = "https://shared.example/v1"
+    first = ProbeAuth("test-key", {"X-Account": "first"})
+    again = ProbeAuth("test-key", {"X-Account": "first"})
+    other = ProbeAuth("test-key", {"X-Account": "other"})
+    assert probe_memo_key(url, first) == probe_memo_key(url, again)
+    assert probe_memo_key(url, first) != probe_memo_key(url, other)
+
+
 def test_keyless_caller_probes_the_configured_endpoint_with_its_key(gated_server):
     """A caller that drops the key (a restored session, pricing) still reads the window, and an
     endpoint the config does not own never receives that key."""
@@ -62,6 +73,29 @@ def test_main_endpoint_default_headers_ride_its_metadata_probe(gated_server):
 
     assert get_model_context_length("probe-model", base_url=configured, api_key="backend-key", provider="custom") == 123456
     assert any(entry[1:] == ("/v1/models", "Bearer backend-key", "gw-secret") for entry in seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["custom", "custom:proxy"])
+@pytest.mark.parametrize("recorded", [False, True])
+async def test_status_keeps_the_primary_gateway_header(gated_server, provider, recorded, monkeypatch):
+    from hermes_constants import get_hermes_home
+    from tests.gateway.test_status_command import _context_entry, _make_event, _make_runner, _route
+
+    (url, _other), seen = gated_server
+    config = {"model": {"provider": provider, "base_url": url, "api_key": "backend-key",
+                        "default": "probe-model", "default_headers": {"api-key": "gw-secret"}}}
+    if provider == "custom:proxy":
+        config["providers"] = {"proxy": {"base_url": url, "api_key": "backend-key"}}
+    save_config(config)
+    monkeypatch.setattr("gateway.run._hermes_home", get_hermes_home())
+    runner = _make_runner(_context_entry("sess-header", stored_prompt_tokens=9_000))
+    runner.session_store.get_model_override.return_value = None
+    if recorded:
+        runner.persistence.aio.usage.recent_route.return_value = _route("probe-model", provider, url)
+    result = await runner._handle_message(_make_event("/status"))
+    assert any(entry[1:] == ("/v1/models", "Bearer backend-key", "gw-secret") for entry in seen)
+    assert result and "123,456" in result
 
 
 def _port(url: str) -> int:

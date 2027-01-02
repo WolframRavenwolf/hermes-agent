@@ -22,6 +22,7 @@ from gateway.session_info_reads import (
 )
 from gateway.slash_access import is_private_chat, policy_for_runner_source
 from gateway.session_transcript import TranscriptReadError
+from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.status_report import STATUS_STAMP, build_status_fields
 from persistence.core.errors import FenceStale
 
@@ -172,6 +173,140 @@ def _route_identity(provider, requested, base_url, model: str) -> str:
         return name
 
 
+def _recorded_status_route(row: dict):
+    """Only a recorded endpoint can replace the runtime route for the window lookup."""
+    model = _clean_str(row.get("model"))
+    provider = _clean_str(row.get("billing_provider"))
+    base_url = _clean_str(row.get("billing_base_url"))
+    route = {} if row.get("_use_runtime_endpoint") else {"base_url": base_url}
+    return model, provider, route, ("", base_url, model)
+
+
+def _recorded_window_route(route: dict, runtime: dict) -> dict:
+    """Only reuse a credential for the provider and endpoint it was resolved for."""
+    provider = _clean_str(route.get("provider"))
+    # Billing may retain the configured name while the runtime reports its transport as custom.
+    named = (runtime.get("provider") == "custom" and provider.startswith("custom:")
+             and provider == runtime.get("requested_provider"))
+    matches = (
+        provider and (provider == runtime.get("provider") or named)
+        and route.get("base_url")
+        and normalize_route_base_url(route["base_url"]) == normalize_route_base_url(runtime.get("base_url"))
+    )
+    from agent.model_metadata_auth import ProbeAuth
+    # An empty string would ask the metadata client to pick a credential by URL again.
+    if matches and runtime.get("requested_provider"):
+        route = {**route, "requested_provider": runtime["requested_provider"]}
+    return {**route, "api_key": runtime.get("api_key") if matches and runtime.get("api_key") else ProbeAuth("", {})}
+
+
+def _custom_window_auth(route: dict, model: str, config: dict) -> dict:
+    """Keep the bearer and headers together. A shared URL alone never identifies an account."""
+    from agent.custom_entry_pool import _entry_holds_credential, entry_declares_credential
+    from agent.model_metadata_auth import ProbeAuth, model_probe_headers
+    from hermes_cli.runtime_provider import frozen_runtime_config
+    from hermes_cli.runtime_provider_custom import (
+        _enabled_entries, _get_named_custom_provider, _named_entry_probe_key, _named_entry_wire, _rp,
+    )
+
+    url = _clean_str(route.get("base_url"))
+    owner = _clean_str(route.get("requested_provider")) or _clean_str(route.get("provider"))
+    auth = route.get("api_key")
+    empty = {**route, "api_key": ProbeAuth("", {})}
+    if isinstance(auth, ProbeAuth):
+        return route  # Includes an explicit decision to withhold credentials.
+
+    def primary_headers(key: str, endpoint: str) -> dict[str, str]:
+        primary = config.get("model")
+        if not isinstance(primary, dict) or primary.get("provider") != owner:
+            return {}
+        if entry_declares_credential(primary) and not _entry_holds_credential(primary, key, ""):
+            return {}
+        return model_probe_headers(primary, endpoint)
+
+    if owner not in ("", "custom", "auto"):
+        entry = _get_named_custom_provider(owner, config=config, resolve_credentials=False)
+        if entry:
+            with frozen_runtime_config(config):
+                _, wire = _named_entry_wire(_rp(), owner, entry, model)
+                if url and normalize_route_base_url(url) not in {
+                    normalize_route_base_url(wire), normalize_route_base_url(entry["base_url"]),
+                }:
+                    return empty
+                # The active turn already owns a pool selection. A second pick can rotate to a sibling.
+                if auth or route.get("_runtime_resolved") and url:
+                    key = auth if isinstance(auth, str) else ""
+                    wire = url or wire
+                else:
+                    key = _named_entry_probe_key(_rp(), entry, entry["base_url"]) or ""
+            headers = primary_headers(key, wire)
+            headers.update(entry.get("extra_headers") or {})
+            return {**route, "base_url": wire, "api_key": ProbeAuth(key, headers)}
+        if owner.startswith("custom:") and route.get("provider") == "custom":
+            return empty
+    if not url or (not auth and not route.get("_runtime_resolved")):
+        return route
+    key = auth if isinstance(auth, str) else ""
+    headers = primary_headers(key, url)
+    if route.get("provider") != "custom":
+        return {**route, "api_key": ProbeAuth(key, headers)}
+    matches = [entry for _, entry in _enabled_entries(config)
+               if normalize_route_base_url(entry.get("base_url")) == normalize_route_base_url(url)]
+    keyed = [entry for entry in matches if key and _entry_holds_credential(entry, key, "")]
+    if len(keyed) == 1:
+        headers.update(keyed[0].get("extra_headers") or {})
+    elif len(matches) == 1 and not entry_declares_credential(matches[0]) and not headers:
+        headers.update(matches[0].get("extra_headers") or {})
+    return {**route, "api_key": ProbeAuth(key, headers)}
+
+
+def _window_probe_route(route: dict, model: str) -> dict:
+    """Bind probe headers to the selected account even if another entry serves the same URL."""
+    from agent.model_metadata_auth import ProbeAuth
+    from gateway.run import _load_gateway_config, _resolve_runtime_agent_kwargs, _resolve_runtime_agent_kwargs_for_provider
+    from gateway.run_turn_prepare import resolve_override_runtime_kwargs
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
+    from hermes_cli.models import normalize_opencode_base_url, opencode_provider_family
+
+    provider, url = _clean_str(route.get("provider")), _clean_str(route.get("base_url"))
+    if provider == "custom" and _clean_str(route.get("requested_provider")):
+        provider = _clean_str(route["requested_provider"])
+    if not url and (not provider or "api_key" not in route or route.get("_runtime_resolved")):
+        return route  # An endpointless billing record still uses the default runtime.
+    if not url:
+        route = {**route, "_runtime_resolved": True}  # A pin must never fall back to another provider.
+    try:
+        config = _load_gateway_config()
+        if provider and provider != "custom":
+            bound = _custom_window_auth(route, model, config)
+            if isinstance(bound.get("api_key"), ProbeAuth):
+                return bound
+        if url and (route.get("api_key") or route.get("_runtime_resolved")):
+            return _custom_window_auth(route, model, config)
+        if not provider:
+            return {**route, "api_key": ProbeAuth("", {})}
+        if "api_key" in route:
+            # Match turn preparation: a direct alias can own a different key from the profile.
+            # Never probe a previous boot's port if the managed server is unavailable.
+            managed = provider.lower() in LLAMACPP_ALIASES
+            if managed:
+                route = {**route, "base_url": "", "_runtime_resolved": True}
+            runtime = (resolve_override_runtime_kwargs(provider, model, url) if provider == "custom" and url
+                       else _resolve_runtime_agent_kwargs_for_provider(provider, target_model=model))
+            if managed or not url:
+                route = {**route, "base_url": runtime.get("base_url")}
+            elif opencode_provider_family(provider) is not None:
+                route = {**route, "base_url": normalize_opencode_base_url(provider, runtime.get("api_mode"), url)}
+            if runtime.get("provider") == "custom" and provider != "custom":
+                runtime = {**runtime, "provider": runtime.get("requested_provider")}
+        else:
+            runtime = _resolve_runtime_agent_kwargs()
+        return _custom_window_auth(_recorded_window_route(route, runtime), model, config)
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- metadata must never borrow another account's key
+        return {**route, "api_key": ProbeAuth("", {})}
+
+
 def _status_model_route(
     status_agent, active_override: dict, persisted_route: dict, session_row: dict, session_entry, snapshot=None
 ):
@@ -193,22 +328,19 @@ def _status_model_route(
         agent_model = _clean_str(getattr(status_agent, "model", ""))
         routes.append((agent_model, _clean_str(getattr(status_agent, "provider", "")),
                        {"base_url": _clean_str(getattr(status_agent, "base_url", "")),
-                        "api_key": _clean_str(getattr(status_agent, "api_key", ""))},
+                        "api_key": _clean_str(getattr(status_agent, "api_key", "")),
+                        "requested_provider": _clean_str(getattr(status_agent, "requested_provider", ""))},
                        (_clean_str(getattr(status_agent, "requested_provider", "")),
                         _clean_str(getattr(status_agent, "base_url", "")), agent_model)))
     context_total = snapshot.context_window if snapshot is not None else 0
     override_model = _clean_str(active_override.get("model"))
     routes.append((override_model, _clean_str(active_override.get("provider")),
                    {"base_url": _clean_str(active_override.get("base_url")),
-                    "api_key": _clean_str(active_override.get("api_key"))},
+                    "api_key": active_override.get("api_key"), "requested_provider": active_override.get("requested_provider")},
                    (_clean_str(active_override.get("requested_provider")),
                     _clean_str(active_override.get("base_url")), override_model)))
-    persisted_model = _clean_str(persisted_route.get("model"))
-    routes.append((persisted_model, _clean_str(persisted_route.get("billing_provider")), {},
-                   ("", _clean_str(persisted_route.get("billing_base_url")), persisted_model)))
-    row_model = _clean_str(session_row.get("model"))
-    row_route = (row_model, _clean_str(session_row.get("billing_provider")), {},
-                 ("", _clean_str(session_row.get("billing_base_url")), row_model))
+    routes.append(_recorded_status_route(persisted_route))
+    row_route = _recorded_status_route(session_row)
     # First fully-resolved (model AND provider) route wins; the SessionDB row is used even if partial.
     model_name, raw_provider, route, identity = next((r for r in routes if r[0] and r[1]), row_route)
     provider_name = _route_identity(raw_provider, *identity)
@@ -220,8 +352,8 @@ def _status_model_route(
     model_cfg = model_cfg if isinstance(model_cfg, dict) else {}
     model_name = model_name or _resolve_gateway_model(user_config)
     if not provider_name:
-        raw_provider = _clean_str(model_cfg.get("provider"))
-        provider_name = _route_identity(raw_provider, "", model_cfg.get("base_url"), model_name)
+        # A display fallback cannot establish which provider owned a recorded endpoint.
+        provider_name = _route_identity(model_cfg.get("provider"), "", model_cfg.get("base_url"), model_name)
     # No raw ``model.context_length`` pin here: the resolver applies it only while the displayed
     # route still matches the configured one (a session /model switch must not inherit it).
     return model_name, provider_name, context_used, context_total, {"provider": raw_provider, **route}
@@ -229,28 +361,32 @@ def _status_model_route(
 
 def _routes_for_default(default_route: tuple[str, str, str], persisted_route: dict, session_row: dict):
     """``(persisted_route, session_row)`` with any recorded route that disagrees with the chat's
-    default ``(model, provider, base_url)`` replaced by that default (#130572). A recorded route
-    agrees when the model matches and so does the provider (when the default names one) — and, for a
-    bare ``custom``, the endpoint too: every unnamed endpoint reports that same provider string, so
-    only the URL tells two of them apart."""
+    default ``(model, provider, base_url)`` replaced by that default (#130572). Providers can
+    have several mirrors. A named ``custom:<name>`` session, however, can have its
+    own endpoint and context pin even when the profile default points elsewhere."""
     model, provider, base_url = default_route
     if not model:
         return persisted_route, session_row
-    from hermes_cli.route_identity import normalize_route_base_url
     endpoint = normalize_route_base_url(base_url)
 
     def _agrees(row_model, row_provider, row_base_url) -> bool:
         if _clean_str(row_model) != model or (provider and _clean_str(row_provider) != provider):
             return False
-        return provider != "custom" or normalize_route_base_url(row_base_url) == endpoint
+        if provider.startswith("custom:"):
+            return True
+        recorded = normalize_route_base_url(row_base_url)
+        if provider == "custom" or (endpoint and recorded):
+            return recorded == endpoint
+        return True
 
     if not _agrees(persisted_route.get("model"), persisted_route.get("billing_provider"),
                    persisted_route.get("billing_base_url")):
         persisted_route = {}
     if not _agrees(session_row.get("model"), session_row.get("billing_provider"),
                    session_row.get("billing_base_url")):
-        # The endpoint moves with the provider: a replaced row must not hand the old entry's URL on.
-        session_row = {**session_row, "model": model, "billing_provider": provider, "billing_base_url": base_url}
+        # The default URL names the entry, but the window lookup needs the runtime's key and pin.
+        session_row = {**session_row, "model": model, "billing_provider": provider,
+                       "billing_base_url": base_url, "_use_runtime_endpoint": True}
     return persisted_route, session_row
 
 
@@ -348,9 +484,32 @@ class GatewayStatusCommandsMixin:
 
     if TYPE_CHECKING:
         async_session_store: Any
+        session_store: Any
+        def _session_model_override(self, session_key: str) -> dict | None: ...
         def _adapters_for_profile(self, profile: str | None) -> dict: ...
         def _delivery_adapter_for(self, source: SessionSource | None) -> Any: ...
         def _profile_scope_for_source(self, source: SessionSource) -> AbstractContextManager: ...
+
+    def _window_override(self, source, session_key: str) -> dict:
+        """Read the pin without restoring a turn, rotating its credentials or populating the agent cache."""
+        from gateway.session import sanitize_model_override
+        from hermes_cli.runtime_provider import is_foreign_provider_endpoint
+
+        with self._profile_scope_for_source(source):
+            override = self._session_model_override(session_key)
+            if override is None:
+                saved = _quiet_sync(lambda: self.session_store.get_model_override(session_key))
+                override = sanitize_model_override(saved) or {}
+                if is_foreign_provider_endpoint(override.get("provider"), override.get("base_url")):
+                    override.pop("base_url", None)
+            if key_route := override.get("_window_key_route"):
+                provider, url = key_route
+                if provider == "custom" and override.get("provider") != "custom":
+                    provider = override.get("requested_provider")
+                return _recorded_window_route(override, {
+                    "provider": provider, "base_url": url, "api_key": override.get("api_key"),
+                })
+            return override
 
     async def _handle_status_command(self, event: MessageEvent) -> str:
         """Handle /status command. A caller granted ``status-egress`` without ``status`` gets only the
@@ -373,14 +532,14 @@ class GatewayStatusCommandsMixin:
         )
         # Prefer the live or cached agent (actual runtime route + context compressor); fall back
         # to an active /model override, then SessionDB metadata + last_prompt_tokens so /status
-        # stays useful between turns. Rehydrate first so this precedence survives gateway restarts.
+        # stays useful between turns. Read the persisted pin after a restart without starting a turn.
         status_agent = agent if is_running else self._cached_agent_for(session_key)
-        self._rehydrate_session_model_override(session_key)
-        active_override = self._session_model_override(session_key) or {}
+        active_override = await asyncio.to_thread(self._window_override, source, session_key)
+        next_runtime = None
         if (status_agent is None or status_agent is _AGENT_PENDING_SENTINEL) and not active_override.get("model"):
             # Nothing resident and no /model pin: the next turn runs the channel/config default, so a
             # SessionDB route recorded under an older default is history, not the current model.
-            default_route = await asyncio.to_thread(self._status_next_turn_route, source, session_key)
+            default_route, next_runtime = await asyncio.to_thread(self._status_next_turn_route, source, session_key)
             persisted_route, session_row = _routes_for_default(default_route, persisted_route, session_row)
         snapshot = _live_snapshot(status_agent)
         model_name, provider_name, context_used, context_total, route = await asyncio.to_thread(
@@ -388,12 +547,22 @@ class GatewayStatusCommandsMixin:
             session_row, session_entry, snapshot
         )
         if not context_total and model_name:
+            if next_runtime:
+                # The channel's endpoint and key can differ from the profile's default.
+                route = _recorded_window_route(route, next_runtime) if route.get("base_url") else next_runtime
             # Same resolver /context uses (off-loop: it can probe /models). A window the resolver only
             # invented (unknown model → DEFAULT_FALLBACK_CONTEXT) stays hidden rather than being shown
             # as a real limit; the occupancy-only line below is honest for that case.
-            resolved = await self._resolve_route_context(source, model_name, route)
-            if resolved is not None and resolved.context_source != "default":
-                context_total = _int_value(resolved.context_length)
+            # Bound the optional wait even when the probe continues on a worker thread.
+            try:
+                resolved = await asyncio.wait_for(
+                    self._resolve_route_context(source, model_name, route), timeout=3.0)
+            except TimeoutError:
+                resolved = None
+            if (resolved is not None and resolved.context_source != "default"
+                    and isinstance(resolved.context_length, int) and not isinstance(resolved.context_length, bool)
+                    and resolved.context_length > 0):
+                context_total = resolved.context_length
 
         fields = build_status_fields(
             session_entry.session_id, None, session_row, title=title, model=model_name, provider=provider_name,
@@ -525,14 +694,15 @@ class GatewayStatusCommandsMixin:
         with self._profile_scope_for_source(source):
             return _status_model_route(*args)
 
-    def _status_next_turn_route(self, source, session_key) -> tuple[str, str, str]:
-        """``(model, provider, base_url)`` the next turn resolves for this session, from the turn's own
+    def _status_next_turn_route(self, source, session_key) -> tuple[tuple[str, str, str], dict | None]:
+        """Display identity and separate window lookup credentials from the turn's own
         resolver (``_resolve_session_agent_runtime``: a LOCAL session's frozen launch policy,
         channel_overrides incl. provider-only ones, then the profile's config) inside the owning
-        profile's scope, which slash dispatch does not bind on a multiplexed runner. ``("", "", "")``
-        when it cannot resolve: the recorded route is then left as is rather than replaced by a guess."""
+        profile's scope, which slash dispatch does not bind on a multiplexed runner. Leave the
+        recorded route intact when resolution fails. Never put credentials into the display row."""
+        from hermes_cli.runtime_provider import deferred_token_mint, stored_logins_only
         try:
-            with self._profile_scope_for_source(source):
+            with self._profile_scope_for_source(source), stored_logins_only(), deferred_token_mint():
                 # record_notice=False: the runner's fallback notice is another turn's one-shot slot.
                 model, runtime = self._resolve_session_agent_runtime(
                     source=source, session_key=session_key, fallback=False, record_notice=False)
@@ -542,8 +712,12 @@ class GatewayStatusCommandsMixin:
                                            runtime.get("base_url"), _clean_str(model))
         except Exception:  # health: allow BLE001 -- /status is fail-open; the turn reports the error
             logger.debug("/status could not resolve the next turn's route", exc_info=True)
-            return "", "", ""
-        return _clean_str(model), provider, _clean_str(runtime.get("base_url"))
+            return ("", "", ""), None
+        base_url = _clean_str(runtime.get("base_url"))
+        window_route = {"provider": runtime.get("provider"), "base_url": base_url,
+                        "requested_provider": runtime.get("requested_provider"),
+                        "api_key": runtime.get("api_key"), "_runtime_resolved": True}
+        return (_clean_str(model), provider, base_url), window_route
 
     async def _status_session_db_facts(self, session_id: str):
         """``(title, session_row, db_total_tokens, persisted_route)`` for /status; each fail-open.
@@ -632,9 +806,27 @@ class GatewayStatusCommandsMixin:
             t("gateway.context.detail_after_first"),
         ])
 
+    def _context_switch_route(self, source, session_key):
+        """An explicit switch takes precedence over the last billed turn, even after restart."""
+        from gateway.model_switch_mark import switch_state
+        previous, answered = switch_state(self, session_key)
+        if answered:
+            return "", None  # The most recent answer may have used a fallback despite a surviving pin.
+        override = self._window_override(source, session_key)
+        if model := _clean_str(override.get("model")):
+            return model, {k: override.get(k) for k in ("provider", "requested_provider", "base_url", "api_key")}
+        # A global switch or reset clears the override. Only replace recorded usage
+        # if the switch is still waiting for its first answer.
+        if previous:
+            # Two accounts may have the same model, provider and URL in billing history.
+            (model, _, _), runtime = self._status_next_turn_route(source, session_key)
+            if model and runtime:
+                return model, runtime
+        return "", None
+
     async def _resolve_context_figures(self, agent, snapshot, session_entry, source):
         """``(used, context_length, model_name, window_suffix)`` for /context: used = the agent's
-        ``ContextSnapshot`` -> SessionStore; model = agent -> SessionDB row; window = snapshot -> gateway
+        ``ContextSnapshot`` -> SessionStore; model = agent -> switch -> recent usage -> SessionDB row; window = snapshot -> gateway
         model route -> model metadata. The suffix is `` (pinned)`` / `` (fallback)`` from whichever
         source supplied the window."""
         from agent.compaction.context_accounting import agent_context_suffix, context_window_suffix
@@ -642,11 +834,26 @@ class GatewayStatusCommandsMixin:
         context_length = snapshot.context_window if snapshot is not None else 0
         suffix = agent_context_suffix(agent) if context_length else ""
         model_name = _clean_str(getattr(agent, "model", "")) if agent is not None else ""
+        route = None
+        if model_name and not context_length and _clean_str(getattr(agent, "base_url", "")):
+            route = {k: getattr(agent, k, None) for k in ("provider", "requested_provider", "base_url", "api_key")}
+            route["_runtime_resolved"] = True
+        if not model_name:
+            key = read_session_key(self, source)
+            switched = await _quiet(lambda: asyncio.to_thread(self._context_switch_route, source, key))
+            if switched:
+                model_name, route = switched
         if not model_name and (store := self.persistence) is not None:
-            row = await _quiet(lambda: store.aio.sessions.get(session_entry.session_id))
+            # The session's billing fields can still name the first endpoint. Keep the latest
+            # turn's model, provider and endpoint together, even across a mirror change.
+            recent = await _quiet(lambda: store.aio.usage.recent_route(session_entry.session_id))
+            row = recent.route if recent is not None else await _quiet(
+                lambda: store.aio.sessions.get(session_entry.session_id))
             model_name = _clean_str(row.model or "") if row is not None else ""
+            if model_name and (base_url := _clean_str(getattr(row, "billing_base_url", None))):
+                route = {"provider": _clean_str(getattr(row, "billing_provider", None)), "base_url": base_url}
         if not context_length:
-            resolved = await self._resolve_route_context(source, model_name)
+            resolved = await self._resolve_route_context(source, model_name, route)
             if resolved is not None:
                 model_name = model_name or resolved.model
                 context_length = _int_value(resolved.context_length)
@@ -662,13 +869,27 @@ class GatewayStatusCommandsMixin:
     async def _resolve_route_context(self, source, model_name: str, route: dict | None = None):
         """``_resolve_gateway_model_context`` for a non-resident session, run off the event loop inside
         the profile serving ``source`` (multiplex). Fail-open: None on any error."""
-        from gateway.run import _profile_runtime_scope, _resolve_gateway_model_context
+        from agent.model_metadata import _is_bedrock_context
+        from agent.model_metadata_http import offline
+        from gateway.run import _resolve_gateway_model_context, _resolve_runtime_agent_kwargs
+        from hermes_cli.runtime_provider import deferred_token_mint, stored_logins_only
 
         def _resolve():
-            if getattr(getattr(self, "config", None), "multiplex_profiles", False):
-                with _profile_runtime_scope(self._resolve_profile_home_for_source(source)):
-                    return _resolve_gateway_model_context(model_name or None, route)
-            return _resolve_gateway_model_context(model_name or None, route)
+            with self._profile_scope_for_source(source), stored_logins_only(), deferred_token_mint():
+                selected, model = route or {}, model_name
+                if not selected.get("base_url") and "api_key" not in selected and not selected.get("_runtime_resolved"):
+                    # Resolve endpointless records once, before binding headers and offline policy.
+                    runtime = _quiet_sync(_resolve_runtime_agent_kwargs) or {}
+                    if "_fallback_notice" not in runtime:
+                        model = model or runtime.get("model")
+                    selected = {**runtime, "_runtime_resolved": True}
+                window_route = _window_probe_route(selected, model or "")
+                provider = window_route.get("provider") or ""
+                if _is_bedrock_context(window_route.get("base_url") or "", provider) or provider in ("vertex", "moa"):
+                    # No Bedrock Converse requests or token exchanges for an informational command.
+                    with offline():
+                        return _resolve_gateway_model_context(model or None, window_route)
+                return _resolve_gateway_model_context(model or None, window_route)
         return await _quiet(lambda: asyncio.to_thread(_resolve))
 
     async def _handle_agents_command(self, event: MessageEvent) -> str:

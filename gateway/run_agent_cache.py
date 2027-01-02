@@ -182,6 +182,9 @@ class GatewayAgentCacheMixin:
             # retries the resolution for that provider on each turn (default route + notice meanwhile).
             try:
                 runtime = resolve_override_runtime_kwargs(provider, persisted.get("model"), override.get("base_url"))
+                # A saved mirror can differ from the endpoint that supplied the key.
+                # Preserve that distinction for metadata lookups, in memory only.
+                override["_window_key_route"] = (runtime.get("provider"), runtime.get("base_url"))
                 for k in ("api_key", "api_mode", "credential_pool", "requested_provider", "max_tokens"):
                     override[k] = runtime.get(k)
                 override["request_overrides"] = dict(runtime.get("request_overrides") or {})

@@ -25,7 +25,7 @@ from agent.context_default_record import mark_context_defaulted, mark_context_un
 from agent.model_metadata_llamacpp import _apply_llamacpp_props, llamacpp_context
 from agent.model_metadata_memo_bounds import MEMO_LOCK, bound_codex_caches, remember_endpoint_models as _remember_endpoint_models
 from agent.process_transport import is_local_server as _is_local_server
-from agent.model_metadata_auth import probe_api_key, probe_headers, probe_memo_key
+from agent.model_metadata_auth import ProbeAuth, probe_api_key, probe_headers, probe_memo_key
 from agent.model_metadata_memo_keys import endpoint_disk_slot as _endpoint_disk_slot
 
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname
@@ -1587,6 +1587,8 @@ def _query_anthropic_context_length(model: str, base_url: str, api_key: Any) -> 
     is skipped; so is a ``key_cmd`` callable token source, which the metadata probe never mints (#114967).
     """
     from agent.anthropic_credentials import _is_oauth_token
+    if isinstance(api_key, ProbeAuth):
+        api_key = api_key.api_key
     if not api_key or not isinstance(api_key, str) or _is_oauth_token(api_key):
         return None
     try:
@@ -1723,15 +1725,9 @@ def _codex_catalog_urls(base_url: str = "") -> tuple[str, ...]:
 CODEX_MODELS_CATALOG_URLS = _codex_catalog_urls()
 
 
-def _codex_catalog_probe_allowed(access_token: str, base_url: str = "") -> bool:
-    """Whether a catalog probe may carry ``access_token`` to ``base_url``'s ``/models``.
-
-    The caller binds ``base_url`` to the credential's own route, so a custom gateway is asked with
-    its own key (opaque or JWT). chatgpt.com only accepts ChatGPT OAuth access tokens — JWTs — so a
-    non-JWT credential aimed there is a gateway key composed with the wrong host: refuse it
-    (defense in depth, mirroring ``_probe_codex_quota_restored``'s gate; #121486).
-    """
-    if not access_token:
+def _codex_catalog_probe_allowed(access_token: object, base_url: str = "") -> bool:
+    """Only send JWT-shaped tokens to chatgpt.com. Opaque keys belong to gateways (#121486)."""
+    if not isinstance(access_token, str) or not access_token.strip():
         return False
     base = (base_url or "").strip() or CODEX_MODELS_CATALOG_ENDPOINT
     if not base_url_host_matches(base, "chatgpt.com"):
@@ -1757,9 +1753,10 @@ def fetch_codex_catalog_entries(get: Callable[[str], Any], base_url: str = "") -
     return [], status
 
 
-def _codex_oauth_token_fingerprint(access_token: str, base_url: str = "") -> str:
-    """Non-secret cache key for a Codex OAuth access token (plus the base it was probed against —
-    a gateway's catalog can differ from chatgpt.com's for the same forwarded token)."""
+def _codex_oauth_token_fingerprint(access_token: str | ProbeAuth, base_url: str = "") -> str:
+    """Scope catalog entries to the endpoint, bearer and selected account headers."""
+    if isinstance(access_token, ProbeAuth):
+        access_token = probe_memo_key(base_url, access_token)[1] if access_token.headers else access_token.api_key
     return hashlib.sha256(f"{access_token}\n{(base_url or '').strip().rstrip('/')}".encode()).hexdigest()[:16]
 
 
@@ -1783,20 +1780,21 @@ def _remember_no_codex_catalog(cache_key: str) -> dict[str, int]:
 
 
 @model_metadata_http.offline_skip(lambda *_a, **_k: ({}, False))
-def _fetch_codex_oauth_context_lengths_with_source(access_token: str, base_url: str = "") -> tuple[dict[str, int], bool]:
-    """Account-scoped catalogue context lengths and HTTP freshness; also retain max-context and
-    speed metadata. In-process hits report False and must not drive persistent writes."""
-    if not _codex_catalog_probe_allowed(access_token, base_url):
+def _fetch_codex_oauth_context_lengths_with_source(access_token: str | ProbeAuth, base_url: str = "") -> tuple[dict[str, int], bool]:
+    """Account-scoped catalog and HTTP freshness. In-process hits must not drive persistent writes."""
+    token = access_token.api_key if isinstance(access_token, ProbeAuth) else access_token
+    if not _codex_catalog_probe_allowed(token, base_url):
         return {}, False
     now = time.time()
     cache_key = _codex_oauth_token_fingerprint(access_token, base_url)
     cached = _codex_oauth_context_cache.get(cache_key)
     if cached is not None and now - cached[1] < _CODEX_OAUTH_CONTEXT_CACHE_TTL:
         return cached[0], False
-    # Without ChatGPT-Account-ID /backend-api/codex/models returns ``{"models":[]}`` (HTTP 200) and
-    # the probe silently falls back; residency-enforced workspaces 401 without the residency header.
+    # ChatGPT requires account and residency headers. Never replace the checked bearer.
     from agent.codex_headers import codex_account_headers
-    headers = {"Authorization": f"Bearer {access_token}", **codex_account_headers(access_token)}
+    extra = access_token.headers if isinstance(access_token, ProbeAuth) else {}
+    headers = {k: v for k, v in extra.items() if k.lower() != "authorization"}
+    headers.update({"Authorization": f"Bearer {token}", **codex_account_headers(token)})
     try:
         entries, status = fetch_codex_catalog_entries(
             lambda url: model_metadata_http.get(url, headers=headers, timeout=(5, 10), verify=model_metadata_http.resolve_verify()),
